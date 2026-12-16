@@ -217,6 +217,8 @@ async function copyBody() {
         </div>
       </header>
 
+      <ExchangeActivity :paused="paused" />
+
       <UTable
         v-model:global-filter="filter"
         :data="rows"

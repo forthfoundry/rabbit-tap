@@ -10,6 +10,7 @@
   "dependencies": {
     "@iconify-json/lucide": "^1.2.166",
     "@nuxt/ui": "^4.13.2",
+    "@tanstack/charts": "^1.5.1",
     "motion-v": "^2.14.1",
     "nuxt": "^4.7.1",
     "tailwindcss": "^4.3.5",

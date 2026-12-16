@@ -42,6 +42,19 @@ type tap struct {
 	bindingKey string
 }
 
+// exchanges is the configured exchanges, in order, each once (one may have several binding keys).
+func (c config) exchanges() []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, t := range c.taps {
+		if !seen[t.exchange] {
+			seen[t.exchange] = true
+			out = append(out, t.exchange)
+		}
+	}
+	return out
+}
+
 func loadConfig() (config, error) {
 	c := config{
 		rabbitURL:    os.Getenv("RABBITMQ_URL"),
@@ -182,7 +195,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              cfg.listenAddr,
-		Handler:           newServer(store, hub),
+		Handler:           newServer(store, hub, cfg.exchanges()),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
