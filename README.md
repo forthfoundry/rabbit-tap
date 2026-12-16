@@ -65,6 +65,7 @@ docker build -t rabbit-tap .
 | `RABBITMQ_EXCHANGES` | (required) | Comma-separated `exchange[:bindingKey]`. The key defaults to `#` (everything on a topic exchange); fanout exchanges ignore it. Example: `events:order.*,audit`. |
 | `DATA_DIR` | `/data` | Where `events.db` (SQLite) lives. Mount a persistent volume here. |
 | `RETENTION` | `48h` | How long events are kept. A Go duration such as `48h` or `90m`. Pruned at start and every 10 minutes. |
+| `MAX_EVENTS` | `100` | How many events the page shows at once, newest first, and the most one `GET /api/events` returns. Older events are still stored until `RETENTION`. |
 | `MAX_BODY_BYTES` | `1048576` | Bodies larger than this are stored truncated, and are flagged as truncated in the UI. |
 | `PORT` | `8080` | The HTTP port, bound on all interfaces (`0.0.0.0`). Platforms such as Railway set it themselves. |
 | `QUEUE_EXPIRES` | `24h` | How long the queue survives with no rabbit-tap reading it (RabbitMQ's `x-expires`). |
@@ -84,9 +85,9 @@ rabbit-tap reads the original exchange and routing key from the trace headers, s
 
 ## The page
 
-- At the top, a stacked bar chart of events per exchange per minute over the past hour, counted by the server over everything stored (not just the rows on the page). Only exchanges with at least one event in the hour are drawn; hover a bar for each one's count that minute. It refreshes every 30 seconds while open, and not while paused. Collapse it with its header; the page remembers that in a cookie.
-- Newest first, updated live over Server-Sent Events. It holds at most the latest 100 events; older ones drop off the page but stay in the database.
-- **Pause** freezes the table while you look at something, and counts what arrives meanwhile. **Resume** reloads the latest 100.
+- At the top, a stacked bar chart of events per exchange per minute over the past hour, counted by the server over everything stored (not just the rows on the page). Only exchanges with at least one event in the hour are drawn; hover a bar for each one's count that minute. Each exchange has the same colour in the chart and in the table's exchange badges. It refreshes every 30 seconds while open, and not while paused. Collapse it with its header; the page remembers that in a cookie.
+- Newest first, updated live over Server-Sent Events. It holds at most the latest `MAX_EVENTS` (100) events; older ones drop off the page but stay in the database.
+- **Pause** freezes the table while you look at something, and counts what arrives meanwhile. **Resume** reloads the latest `MAX_EVENTS`.
 - The filter box filters the rows on the page.
 - Click a row to load the full body: pretty-printed and highlighted if it is JSON, shown as received if not.
 
@@ -94,7 +95,8 @@ rabbit-tap reads the original exchange and routing key from the trace headers, s
 
 | | |
 |---|---|
-| `GET /api/events?limit=100&before=<id>&after=<id>` | Event summaries (with a body preview), newest first. `limit` is capped at 100. |
+| `GET /api/config` | `{ maxEvents, exchanges }`: `MAX_EVENTS` and the configured exchanges in order, which the UI reads once to size its list and give each exchange its colour. |
+| `GET /api/events?limit=<n>&before=<id>&after=<id>` | Event summaries (with a body preview), newest first. `limit` defaults to, and is capped at, `MAX_EVENTS`. |
 | `GET /api/events/{id}` | One event, with its full `body`. |
 | `GET /api/stats` | Events per exchange per minute over the past hour: `{ from, to, bucketMs, exchanges, buckets: [{ start, counts }] }`, `exchanges` being those with at least one event in the hour, and every bucket counting each of them. Times are unix milliseconds; the last bucket is the minute in progress. |
 | `GET /api/stream` | Server-Sent Events, one per stored event. Accepts `Last-Event-ID` (or `?after=<id>`) to replay what was missed. |

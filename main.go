@@ -29,6 +29,8 @@ type config struct {
 	listenAddr   string
 	retention    time.Duration
 	maxBodyBytes int
+	// maxEvents is how many events the UI holds at once, and the most one API call returns.
+	maxEvents int
 
 	// The durable queue rabbit-tap reads from (see consumer.go).
 	queueName      string
@@ -61,6 +63,7 @@ func loadConfig() (config, error) {
 		dataDir:      envOr("DATA_DIR", "/data"),
 		retention:    48 * time.Hour,
 		maxBodyBytes: 1 << 20,
+		maxEvents:    100,
 
 		queueExpires:   24 * time.Hour,
 		queueMaxLength: 1_000_000,
@@ -105,6 +108,13 @@ func loadConfig() (config, error) {
 			return c, fmt.Errorf("MAX_BODY_BYTES %q is not a positive integer", v)
 		}
 		c.maxBodyBytes = n
+	}
+	if v := os.Getenv("MAX_EVENTS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return c, fmt.Errorf("MAX_EVENTS %q is not a positive integer", v)
+		}
+		c.maxEvents = n
 	}
 	if v := os.Getenv("QUEUE_EXPIRES"); v != "" {
 		d, err := time.ParseDuration(v)
@@ -195,7 +205,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              cfg.listenAddr,
-		Handler:           newServer(store, hub, cfg.exchanges()),
+		Handler:           newServer(store, hub, cfg.exchanges(), cfg.maxEvents),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {

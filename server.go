@@ -18,8 +18,6 @@ import (
 //go:embed all:ui/dist
 var uiFS embed.FS
 
-const maxListLimit = 100
-
 // The window and resolution of GET /api/stats: the past hour, a bar a minute.
 const (
 	statsWindow = time.Hour
@@ -36,19 +34,34 @@ type statsResponse struct {
 	Buckets   []ExchangeCounts `json:"buckets"`
 }
 
+// configResponse is GET /api/config: what the UI needs of the server's configuration, read once
+// when the page loads. The UI is static files built once, so it can't take settings of its own.
+type configResponse struct {
+	// MaxEvents is how many events the page holds (MAX_EVENTS).
+	MaxEvents int `json:"maxEvents"`
+	// Exchanges is the configured exchanges, in configuration order. The UI gives each its colour
+	// by this order, so an exchange keeps its colour whichever others are active.
+	Exchanges []string `json:"exchanges"`
+}
+
 // newServer routes the API and the UI. monitored is the configured exchanges, in configuration
-// order, without duplicates.
-func newServer(s *store, h *hub, monitored []string) http.Handler {
+// order, without duplicates. maxEvents caps every list the API returns (MAX_EVENTS).
+func newServer(s *store, h *hub, monitored []string, maxEvents int) http.Handler {
 	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, configResponse{MaxEvents: maxEvents, Exchanges: monitored})
+	})
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("ok"))
 	})
 
-	// GET /api/events?limit=100[&before=<id>][&after=<id>] — summaries, newest first.
+	// GET /api/events?limit=<n>[&before=<id>][&after=<id>] — summaries, newest first. The limit
+	// defaults to, and is capped at, MAX_EVENTS.
 	mux.HandleFunc("GET /api/events", func(w http.ResponseWriter, r *http.Request) {
-		limit := intParam(r, "limit", maxListLimit)
-		limit = max(1, min(limit, maxListLimit))
+		limit := intParam(r, "limit", maxEvents)
+		limit = max(1, min(limit, maxEvents))
 		events, err := s.Recent(r.Context(), limit, int64Param(r, "before"), int64Param(r, "after"))
 		if err != nil {
 			httpError(w, err)
@@ -122,7 +135,7 @@ func newServer(s *store, h *hub, monitored []string) http.Handler {
 			lastID = int64Param(r, "after")
 		}
 		if lastID > 0 {
-			missed, err := s.Recent(r.Context(), maxListLimit, 0, lastID)
+			missed, err := s.Recent(r.Context(), maxEvents, 0, lastID)
 			if err == nil {
 				for i := len(missed) - 1; i >= 0; i-- { // oldest first
 					writeSSE(w, missed[i])
@@ -175,10 +188,11 @@ func newServer(s *store, h *hub, monitored []string) http.Handler {
 }
 
 // statsExchanges is the exchanges the chart shows: those with at least one event in the window,
-// configured ones first in configuration order (so each keeps its colour as others come and go),
-// then any other, sorted. Others appear through the firehose, which labels each event with its
-// real exchange. A quiet exchange is left out rather than drawn at zero: with many configured,
-// the empty series crowded the chart and its tooltip.
+// configured ones first in configuration order, then any other, sorted. (Colours don't depend on
+// this order: the UI assigns them from GET /api/config's list, so the table can match the chart.)
+// Others appear through the firehose, which labels each event with its real exchange. A quiet
+// exchange is left out rather than drawn at zero: with many configured, the empty series crowded
+// the chart and its tooltip.
 func statsExchanges(monitored []string, buckets []ExchangeCounts) []string {
 	active := map[string]bool{}
 	for _, b := range buckets {
