@@ -255,3 +255,44 @@ func runWriter(ctx context.Context, s *store, h *hub, in <-chan rawEvent, maxBod
 		}
 	}
 }
+
+// ExchangeCounts is how many events arrived from each exchange in one time bucket.
+type ExchangeCounts struct {
+	Start  int64            `json:"start"` // unix milliseconds, the bucket's start
+	Counts map[string]int64 `json:"counts"`
+}
+
+// CountsByExchange returns one bucket of bucketWidth for every step from `from` up to `to`,
+// oldest first, each with the number of events per exchange. Buckets and exchanges with no events
+// are left out of the counts; the caller fills in zeros for the exchanges it wants shown.
+func (s *store) CountsByExchange(ctx context.Context, from, to time.Time, bucketWidth time.Duration) ([]ExchangeCounts, error) {
+	width := bucketWidth.Milliseconds()
+	start := from.UnixMilli()
+	n := int((to.UnixMilli() - start + width - 1) / width)
+	out := make([]ExchangeCounts, n)
+	for i := range out {
+		out[i] = ExchangeCounts{Start: start + int64(i)*width, Counts: map[string]int64{}}
+	}
+	// The range on received_at is served by events_received_at; the grouping happens in SQLite, so
+	// a busy hour costs one pass over its index entries rather than shipping rows to Go.
+	rows, err := s.db.QueryContext(ctx, `
+SELECT (received_at - ?) / ? AS bucket, exchange, COUNT(*)
+FROM events
+WHERE received_at >= ? AND received_at < ?
+GROUP BY bucket, exchange`, start, width, start, to.UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var bucket, count int64
+		var exchange string
+		if err := rows.Scan(&bucket, &exchange, &count); err != nil {
+			return nil, err
+		}
+		if bucket >= 0 && bucket < int64(n) {
+			out[bucket].Counts[exchange] = count
+		}
+	}
+	return out, rows.Err()
+}

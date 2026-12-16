@@ -84,6 +84,7 @@ rabbit-tap reads the original exchange and routing key from the trace headers, s
 
 ## The page
 
+- At the top, a stacked bar chart of events per exchange per minute over the past hour, counted by the server over everything stored (not just the rows on the page). Every configured exchange is in its key, at zero if nothing arrived; with the firehose, each real exchange seen in the hour is added. It refreshes every 30 seconds while open, and not while paused. Collapse it with its header; the page remembers that in a cookie.
 - Newest first, updated live over Server-Sent Events. It holds at most the latest 100 events; older ones drop off the page but stay in the database.
 - **Pause** freezes the table while you look at something, and counts what arrives meanwhile. **Resume** reloads the latest 100.
 - The filter box filters the rows on the page.
@@ -95,6 +96,7 @@ rabbit-tap reads the original exchange and routing key from the trace headers, s
 |---|---|
 | `GET /api/events?limit=100&before=<id>&after=<id>` | Event summaries (with a body preview), newest first. `limit` is capped at 100. |
 | `GET /api/events/{id}` | One event, with its full `body`. |
+| `GET /api/stats` | Events per exchange per minute over the past hour: `{ from, to, bucketMs, exchanges, buckets: [{ start, counts }] }`, every bucket counting every exchange in `exchanges`. Times are unix milliseconds; the last bucket is the minute in progress. |
 | `GET /api/stream` | Server-Sent Events, one per stored event. Accepts `Last-Event-ID` (or `?after=<id>`) to replay what was missed. |
 | `GET /healthz` | `ok`. The image's `HEALTHCHECK` calls it through `rabbit-tap healthcheck`. |
 

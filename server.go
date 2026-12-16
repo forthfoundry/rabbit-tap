@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strconv"
 	"sync"
 	"time"
@@ -19,7 +20,25 @@ var uiFS embed.FS
 
 const maxListLimit = 100
 
-func newServer(s *store, h *hub) http.Handler {
+// The window and resolution of GET /api/stats: the past hour, a bar a minute.
+const (
+	statsWindow = time.Hour
+	statsBucket = time.Minute
+)
+
+// statsResponse is GET /api/stats. Every bucket has a count for every exchange in Exchanges, zero
+// when nothing arrived, so a quiet exchange is still drawn and named in the chart's legend.
+type statsResponse struct {
+	From      int64            `json:"from"` // unix milliseconds
+	To        int64            `json:"to"`
+	BucketMs  int64            `json:"bucketMs"`
+	Exchanges []string         `json:"exchanges"`
+	Buckets   []ExchangeCounts `json:"buckets"`
+}
+
+// newServer routes the API and the UI. monitored is the configured exchanges, in configuration
+// order, without duplicates.
+func newServer(s *store, h *hub, monitored []string) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -55,6 +74,31 @@ func newServer(s *store, h *hub) http.Handler {
 			return
 		}
 		writeJSON(w, e)
+	})
+
+	// GET /api/stats — events per exchange per minute over the past hour, counted in SQLite.
+	mux.HandleFunc("GET /api/stats", func(w http.ResponseWriter, r *http.Request) {
+		// Buckets are aligned to the minute, and the last one is the minute in progress.
+		to := time.Now().Truncate(statsBucket).Add(statsBucket)
+		from := to.Add(-statsWindow)
+		buckets, err := s.CountsByExchange(r.Context(), from, to, statsBucket)
+		if err != nil {
+			httpError(w, err)
+			return
+		}
+		exchanges := statsExchanges(monitored, buckets)
+		for _, b := range buckets {
+			for _, ex := range exchanges {
+				b.Counts[ex] += 0 // a zero for every exchange with nothing in this bucket
+			}
+		}
+		writeJSON(w, statsResponse{
+			From:      from.UnixMilli(),
+			To:        to.UnixMilli(),
+			BucketMs:  statsBucket.Milliseconds(),
+			Exchanges: exchanges,
+			Buckets:   buckets,
+		})
 	})
 
 	// GET /api/stream — Server-Sent Events, one `data:` per stored event. On
@@ -128,6 +172,32 @@ func newServer(s *store, h *hub) http.Handler {
 
 	mux.Handle("/", spaHandler())
 	return mux
+}
+
+// statsExchanges is the exchanges the chart shows: every configured one, so one with no traffic
+// is shown at zero rather than hidden, then any other exchange seen in the window, sorted. Others
+// appear through the firehose, which labels each event with its real exchange; for the same reason
+// the firehose's own exchange is left out, since no stored event carries its name.
+func statsExchanges(monitored []string, buckets []ExchangeCounts) []string {
+	out := []string{}
+	seen := map[string]bool{firehoseExchange: true}
+	for _, ex := range monitored {
+		if !seen[ex] {
+			seen[ex] = true
+			out = append(out, ex)
+		}
+	}
+	extra := []string{}
+	for _, b := range buckets {
+		for ex := range b.Counts {
+			if !seen[ex] {
+				seen[ex] = true
+				extra = append(extra, ex)
+			}
+		}
+	}
+	sort.Strings(extra)
+	return append(out, extra...)
 }
 
 // spaHandler serves the embedded Nuxt build, falling back to index.html.

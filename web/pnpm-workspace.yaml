@@ -4,3 +4,7 @@ allowBuilds:
   esbuild: false
   vue-demi: false
 blockExoticSubdeps: false
+# @tanstack/charts (Nuxt UI's UChart) ships agent skills it asks to install; they aren't wanted.
+permissions:
+  '@tanstack/charts':
+    skills: false
