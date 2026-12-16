@@ -1,0 +1,82 @@
+# Builds the image on every push to any branch and pushes it to GHCR as
+#
+#   ghcr.io/forthfoundry/rabbit-tap:<full commit SHA>
+#   ghcr.io/forthfoundry/rabbit-tap:<branch name>      (e.g. `main`; `/` and other characters a tag
+#                                                       can't hold become `-`)
+#
+# Tags pushed to the repository build nothing. Forks build nothing either: the job is skipped
+# there, so a fork's Actions never try to push to a registry it doesn't own.
+name: Image
+
+on:
+  push:
+    branches: ['**']
+
+# A newer push to the same branch supersedes an image still building for it.
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    if: ${{ !github.event.repository.fork }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Image name and tags
+        id: image
+        env:
+          REPOSITORY: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          image="ghcr.io/${REPOSITORY,,}"
+          branch_tag=$(printf '%s' "$BRANCH" | tr -c 'A-Za-z0-9_.-' '-' | sed 's/^[.-]*//' | cut -c1-128)
+          {
+            echo 'tags<<EOF'
+            echo "$image:$GITHUB_SHA"
+            if [ -n "$branch_tag" ]; then echo "$image:$branch_tag"; fi
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        # The workflow's own GITHUB_TOKEN, scoped by `packages: write` above. A package first
+        # pushed from a workflow is linked to this repository and grants it write access.
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.image.outputs.tags }}
+          # `source` links the package to this repository (and shows its README on GHCR);
+          # `revision` names the commit an image was built from without trusting its tags.
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.description=Taps RabbitMQ exchanges and shows every message in a live web page.
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summary
+        env:
+          TAGS: ${{ steps.image.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "Pushed \`$DIGEST\` as:"
+            echo
+            printf '%s\n' "$TAGS" | sed 's/^/- `/; s/$/`/'
+          } >> "$GITHUB_STEP_SUMMARY"

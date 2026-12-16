@@ -1,0 +1,4 @@
+# The built UI is copied in by the Dockerfile (or by hand, see README); only the placeholder is kept.
+ui/dist/*
+!ui/dist/.gitkeep
+/rabbit-tap

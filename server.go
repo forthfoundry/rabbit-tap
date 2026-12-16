@@ -1,0 +1,228 @@
+package main
+
+import (
+	"embed"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"sync"
+	"time"
+)
+
+// The built Nuxt app is copied into ui/dist before `go build` (see Dockerfile).
+//
+//go:embed all:ui/dist
+var uiFS embed.FS
+
+const maxListLimit = 100
+
+func newServer(s *store, h *hub) http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("ok"))
+	})
+
+	// GET /api/events?limit=100[&before=<id>][&after=<id>] — summaries, newest first.
+	mux.HandleFunc("GET /api/events", func(w http.ResponseWriter, r *http.Request) {
+		limit := intParam(r, "limit", maxListLimit)
+		limit = max(1, min(limit, maxListLimit))
+		events, err := s.Recent(r.Context(), limit, int64Param(r, "before"), int64Param(r, "after"))
+		if err != nil {
+			httpError(w, err)
+			return
+		}
+		writeJSON(w, events)
+	})
+
+	// GET /api/events/{id} — one event with its full body.
+	mux.HandleFunc("GET /api/events/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+		if err != nil {
+			http.Error(w, "bad id", http.StatusBadRequest)
+			return
+		}
+		e, err := s.Get(r.Context(), id)
+		if err != nil {
+			httpError(w, err)
+			return
+		}
+		if e == nil {
+			http.Error(w, "not found (it may have aged out)", http.StatusNotFound)
+			return
+		}
+		writeJSON(w, e)
+	})
+
+	// GET /api/stream — Server-Sent Events, one `data:` per stored event. On
+	// reconnect the browser sends Last-Event-ID and we replay what it missed.
+	mux.HandleFunc("GET /api/stream", func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("X-Accel-Buffering", "no")
+
+		// Subscribe before reading the backlog so nothing falls in the gap.
+		sub := h.subscribe()
+		defer h.unsubscribe(sub)
+
+		lastID, _ := strconv.ParseInt(r.Header.Get("Last-Event-ID"), 10, 64)
+		if lastID == 0 {
+			lastID = int64Param(r, "after")
+		}
+		if lastID > 0 {
+			missed, err := s.Recent(r.Context(), maxListLimit, 0, lastID)
+			if err == nil {
+				for i := len(missed) - 1; i >= 0; i-- { // oldest first
+					writeSSE(w, missed[i])
+				}
+				if len(missed) > 0 {
+					lastID = missed[0].ID
+				}
+			}
+		}
+		fmt.Fprint(w, "retry: 3000\n: connected\n\n")
+		flusher.Flush()
+
+		ping := time.NewTicker(20 * time.Second)
+		defer ping.Stop()
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-ping.C:
+				fmt.Fprint(w, ": ping\n\n")
+				flusher.Flush()
+			case e, ok := <-sub.ch:
+				if !ok {
+					return // dropped for being too slow; the browser reconnects and catches up
+				}
+				if e.ID <= lastID {
+					continue // already sent from the backlog
+				}
+				writeSSE(w, e)
+				// Coalesce a burst into one flush.
+				for drained := false; !drained; {
+					select {
+					case e2, ok := <-sub.ch:
+						if !ok {
+							flusher.Flush()
+							return
+						}
+						writeSSE(w, e2)
+					default:
+						drained = true
+					}
+				}
+				flusher.Flush()
+			}
+		}
+	})
+
+	mux.Handle("/", spaHandler())
+	return mux
+}
+
+// spaHandler serves the embedded Nuxt build, falling back to index.html.
+func spaHandler() http.Handler {
+	sub, err := fs.Sub(uiFS, "ui/dist")
+	if err != nil {
+		panic(err)
+	}
+	if _, err := fs.Stat(sub, "index.html"); err != nil {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "UI not built into this binary; the API is at /api/events", http.StatusNotFound)
+		})
+	}
+	files := http.FileServerFS(sub)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		if path != "/" {
+			if _, err := fs.Stat(sub, path[1:]); err != nil {
+				r2 := r.Clone(r.Context())
+				r2.URL.Path = "/"
+				files.ServeHTTP(w, r2)
+				return
+			}
+		}
+		if len(path) > 7 && path[:7] == "/_nuxt/" {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		}
+		files.ServeHTTP(w, r)
+	})
+}
+
+func writeSSE(w http.ResponseWriter, e Event) {
+	b, _ := json.Marshal(e)
+	fmt.Fprintf(w, "id: %d\ndata: %s\n\n", e.ID, b)
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func httpError(w http.ResponseWriter, err error) {
+	slog.Error("http", "err", err)
+	http.Error(w, "internal error", http.StatusInternalServerError)
+}
+
+func intParam(r *http.Request, name string, def int) int {
+	if v, err := strconv.Atoi(r.URL.Query().Get(name)); err == nil {
+		return v
+	}
+	return def
+}
+
+func int64Param(r *http.Request, name string) int64 {
+	v, _ := strconv.ParseInt(r.URL.Query().Get(name), 10, 64)
+	return v
+}
+
+// hub fans stored events out to SSE subscribers. A subscriber that can't keep up
+// is dropped rather than allowed to block the writer.
+type hub struct {
+	mu   sync.Mutex
+	subs map[*subscriber]struct{}
+}
+
+type subscriber struct{ ch chan Event }
+
+func newHub() *hub { return &hub{subs: map[*subscriber]struct{}{}} }
+
+func (h *hub) subscribe() *subscriber {
+	s := &subscriber{ch: make(chan Event, 256)}
+	h.mu.Lock()
+	h.subs[s] = struct{}{}
+	h.mu.Unlock()
+	return s
+}
+
+func (h *hub) unsubscribe(s *subscriber) {
+	h.mu.Lock()
+	if _, ok := h.subs[s]; ok {
+		delete(h.subs, s)
+		close(s.ch)
+	}
+	h.mu.Unlock()
+}
+
+func (h *hub) publish(e Event) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for s := range h.subs {
+		select {
+		case s.ch <- e:
+		default:
+			delete(h.subs, s)
+			close(s.ch)
+		}
+	}
+}

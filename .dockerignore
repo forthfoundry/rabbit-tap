@@ -1,0 +1,9 @@
+web/node_modules
+web/.nuxt
+web/.output
+web/.data
+ui/dist
+Dockerfile
+README.md
+docs
+.github

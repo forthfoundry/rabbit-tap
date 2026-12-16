@@ -1,0 +1,6 @@
+# Install scripts are refused unless listed here as true. None are needed: the app is built to
+# static files and embedded in the Go binary.
+allowBuilds:
+  esbuild: false
+  vue-demi: false
+blockExoticSubdeps: false

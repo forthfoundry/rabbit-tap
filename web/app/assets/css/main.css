@@ -1,0 +1,13 @@
+@import "tailwindcss";
+@import "@nuxt/ui";
+
+/* JSON syntax colours for the event body view (see utils/highlight-json.ts). */
+.json-key { color: var(--ui-text-highlighted); font-weight: 600; }
+.json-string { color: var(--ui-color-success-600); }
+.json-number { color: var(--ui-color-warning-600); }
+.json-bool { color: var(--ui-color-info-600); }
+.json-null { color: var(--ui-text-dimmed); font-style: italic; }
+
+.dark .json-string { color: var(--ui-color-success-400); }
+.dark .json-number { color: var(--ui-color-warning-400); }
+.dark .json-bool { color: var(--ui-color-info-400); }
