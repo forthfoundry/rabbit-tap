@@ -14,8 +14,9 @@ interface TapEvent {
   body?: string
 }
 
-// The page never holds more than this many events, however fast they arrive.
-const MAX_ROWS = 100
+// The page never holds more than MAX_EVENTS events (GET /api/config), however fast they arrive.
+const { config, ready: configReady } = useTapConfig()
+const maxRows = computed(() => config.value?.maxEvents ?? 100)
 
 const UBadge = resolveComponent('UBadge')
 const icon = useTemplateRef<InstanceType<typeof RabbitIcon>>('icon')
@@ -40,6 +41,14 @@ function formatSize(n: number) {
   return `${(n / 1024 / 1024).toFixed(1)} MB`
 }
 
+function exchangeBadgeStyle(exchange: string) {
+  const c = exchangeColor(exchange)
+  return {
+    backgroundColor: `color-mix(in oklab, ${c} 18%, transparent)`,
+    '--tw-ring-color': `color-mix(in oklab, ${c} 55%, transparent)`,
+  }
+}
+
 const columns: TableColumn<TapEvent>[] = [
   {
     accessorKey: 'receivedAt',
@@ -51,7 +60,14 @@ const columns: TableColumn<TapEvent>[] = [
     accessorKey: 'exchange',
     header: 'Exchange',
     cell: ({ row }) => h('div', { class: 'flex items-center gap-1.5 min-w-0' }, [
-      h(UBadge, { variant: 'subtle', color: 'neutral', class: 'truncate max-w-full font-mono' }, () => row.original.exchange || '(default)'),
+      // Tinted with the exchange's colour in the chart above; the text keeps the default colour,
+      // since some of the palette (amber, cyan) is too light to read on a light background.
+      h(UBadge, {
+        variant: 'subtle',
+        color: 'neutral',
+        class: 'truncate max-w-full font-mono',
+        style: exchangeBadgeStyle(row.original.exchange),
+      }, () => row.original.exchange || '(default)'),
       row.original.routingKey
         ? h('span', { class: 'truncate text-xs text-dimmed font-mono' }, row.original.routingKey)
         : null,
@@ -90,13 +106,13 @@ function flush() {
   const newest = rows.value[0]?.id ?? 0
   const fresh = queue.filter(e => e.id > newest).reverse() // newest first
   queue = []
-  if (fresh.length) rows.value = [...fresh, ...rows.value].slice(0, MAX_ROWS)
+  if (fresh.length) rows.value = [...fresh, ...rows.value].slice(0, maxRows.value)
 }
 
 async function loadLatest() {
   loading.value = true
   try {
-    rows.value = await $fetch<TapEvent[]>('/api/events', { query: { limit: MAX_ROWS } })
+    rows.value = await $fetch<TapEvent[]>('/api/events', { query: { limit: maxRows.value } })
   } finally {
     loading.value = false
   }
@@ -130,6 +146,8 @@ async function togglePause() {
 
 onMounted(async () => {
   try {
+    // Before any row is drawn, so the configured exchanges take the first colours.
+    await configReady
     await loadLatest()
   } catch {
     status.value = 'error'
@@ -195,7 +213,7 @@ async function copyBody() {
           </h1>
         </div>
         <UBadge :color="statusBadge.color" variant="subtle" :label="statusBadge.label" />
-        <span class="text-xs text-dimmed hidden sm:inline">latest {{ rows.length }} of max {{ MAX_ROWS }}</span>
+        <span class="text-xs text-dimmed hidden sm:inline">latest {{ rows.length }} of max {{ maxRows }}</span>
 
         <div class="ml-auto flex items-center gap-2">
           <UInput

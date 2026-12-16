@@ -2,7 +2,7 @@
 import type { ChartCategory } from '@nuxt/ui'
 
 // Events per exchange per minute over the past hour, from GET /api/stats. The counts are made by
-// the server over everything stored, not from the 100 events the page holds, and polled rather
+// the server over everything stored, not from the events the page holds, and polled rather
 // than streamed: a minute's bar needn't move with every message.
 
 interface Stats {
@@ -31,8 +31,12 @@ const open = computed({
 const stats = shallowRef<Stats | null>(null)
 const error = ref(false)
 
+const { ready: configReady } = useTapConfig()
+
 async function load() {
   try {
+    // Colours are given in configuration order, so the configuration comes first.
+    await configReady
     stats.value = await $fetch<Stats>('/api/stats')
     error.value = false
   } catch {
@@ -59,9 +63,10 @@ onBeforeUnmount(stop)
 const label = (exchange: string) => exchange || '(default)'
 
 // Exchange names may hold dots and other characters a chart key shouldn't, so each series is
-// keyed by its position and named by its label.
+// keyed by its position and named by its label. Its colour is the exchange's own, as on its badges
+// in the table, rather than UChart's colour for its position.
 const categories = computed<ChartCategory<Record<string, string | number>>[]>(() =>
-  (stats.value?.exchanges ?? []).map((ex, i) => ({ key: `s${i}`, label: label(ex) })),
+  (stats.value?.exchanges ?? []).map((ex, i) => ({ key: `s${i}`, label: label(ex), color: exchangeColor(ex) })),
 )
 
 const minuteFmt = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hour12: false })
