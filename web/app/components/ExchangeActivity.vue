@@ -76,6 +76,8 @@ const total = computed(() => (stats.value?.buckets ?? [])
   .reduce((sum, b) => sum + Object.values(b.counts).reduce((a, n) => a + n, 0), 0))
 
 const count = new Intl.NumberFormat()
+// The tooltip's values arrive formatted; this is how a minute with nothing from an exchange reads.
+const zero = count.format(0)
 </script>
 
 <template>
@@ -107,18 +109,43 @@ const count = new Intl.NumberFormat()
         <div v-else-if="!stats" class="h-[180px] flex items-center justify-center">
           <UIcon name="i-lucide-loader-circle" class="size-5 animate-spin text-muted" />
         </div>
+        <div v-else-if="!categories.length" class="h-[180px] flex items-center justify-center text-sm text-muted">
+          No events in the past hour.
+        </div>
+        <!-- UChart draws its tooltip inside itself rather than in a portal, so without a stacking
+             order of its own the table's sticky, translucent header painted over it. No legend:
+             the tooltip names each exchange, and only those with events that minute. -->
         <UChart
           v-else
           type="bar"
           stacked
-          :legend="true"
+          :legend="false"
           :data="data"
           index="minute"
           :categories="categories"
           :height="180"
           :format="value => count.format(value)"
+          :ui="{ root: 'z-10' }"
           aria-label="Events received per exchange per minute over the past hour"
-        />
+        >
+          <template #tooltip="{ title, rows }">
+            <p class="font-medium text-highlighted">
+              {{ title }}
+            </p>
+            <div
+              v-for="row in rows.filter(r => r.value !== zero)"
+              :key="row.label"
+              class="flex items-center gap-1.5 text-muted"
+            >
+              <span class="size-2 shrink-0 rounded-full" :style="{ backgroundColor: row.color }" />
+              <span class="truncate">{{ row.label }}</span>
+              <span class="ms-auto ps-4 font-medium text-highlighted tabular-nums">{{ row.value }}</span>
+            </div>
+            <p v-if="rows.every(r => r.value === zero)" class="text-muted">
+              No events
+            </p>
+          </template>
+        </UChart>
       </div>
     </template>
   </UCollapsible>

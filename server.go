@@ -27,7 +27,7 @@ const (
 )
 
 // statsResponse is GET /api/stats. Every bucket has a count for every exchange in Exchanges, zero
-// when nothing arrived, so a quiet exchange is still drawn and named in the chart's legend.
+// when nothing arrived that minute, so each series has a value at every step.
 type statsResponse struct {
 	From      int64            `json:"from"` // unix milliseconds
 	To        int64            `json:"to"`
@@ -174,27 +174,30 @@ func newServer(s *store, h *hub, monitored []string) http.Handler {
 	return mux
 }
 
-// statsExchanges is the exchanges the chart shows: every configured one, so one with no traffic
-// is shown at zero rather than hidden, then any other exchange seen in the window, sorted. Others
-// appear through the firehose, which labels each event with its real exchange; for the same reason
-// the firehose's own exchange is left out, since no stored event carries its name.
+// statsExchanges is the exchanges the chart shows: those with at least one event in the window,
+// configured ones first in configuration order (so each keeps its colour as others come and go),
+// then any other, sorted. Others appear through the firehose, which labels each event with its
+// real exchange. A quiet exchange is left out rather than drawn at zero: with many configured,
+// the empty series crowded the chart and its tooltip.
 func statsExchanges(monitored []string, buckets []ExchangeCounts) []string {
+	active := map[string]bool{}
+	for _, b := range buckets {
+		for ex, n := range b.Counts {
+			if n > 0 {
+				active[ex] = true
+			}
+		}
+	}
 	out := []string{}
-	seen := map[string]bool{firehoseExchange: true}
 	for _, ex := range monitored {
-		if !seen[ex] {
-			seen[ex] = true
+		if active[ex] {
+			delete(active, ex)
 			out = append(out, ex)
 		}
 	}
-	extra := []string{}
-	for _, b := range buckets {
-		for ex := range b.Counts {
-			if !seen[ex] {
-				seen[ex] = true
-				extra = append(extra, ex)
-			}
-		}
+	extra := make([]string, 0, len(active))
+	for ex := range active {
+		extra = append(extra, ex)
 	}
 	sort.Strings(extra)
 	return append(out, extra...)
