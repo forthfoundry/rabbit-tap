@@ -12,7 +12,7 @@ rabbit-tap binds its own queue to the exchanges you name and shows each message 
 - **Doesn't miss anything.** Its queue is durable, so messages published while rabbit-tap restarts wait for it.
 - **Keeps history.** Messages are stored in SQLite for 48 hours (configurable), so you can see what happened while you weren't looking.
 - **Small.** One static Go binary with the web UI embedded, in a distroless image of about 24 MB, using a few MB of memory at rest.
-- **Taps everything if you want.** Point it at RabbitMQ's firehose and it shows every message published in a vhost, labelled with its real exchange.
+- **Taps everything if you want.** Give it the management API and it taps every exchange in the vhost, picking up new ones as they appear. Or point it at RabbitMQ's firehose and it shows every message published in a vhost, labelled with its real exchange.
 
 ## Quick start
 
@@ -40,10 +40,35 @@ rabbit-tap reads from its own durable queue, bound to each configured exchange. 
 - **The queue cleans itself up.** It is declared with `x-expires`, so RabbitMQ deletes it once it has gone `QUEUE_EXPIRES` (24h) with no consumer. That covers a rabbit-tap you've removed, and an outage longer than that.
 - **The queue's size is capped.** It holds at most `QUEUE_MAX_LENGTH` messages while rabbit-tap is away. Past that, the oldest are dropped.
 - **Messages are acknowledged only after they're written to SQLite.** A crash means redelivery, not loss. In a crash between the write and the acknowledgement, a message can be stored twice.
-- **Missing exchanges don't block the rest.** Exchanges are usually created by their publishers on first connect, so some may not exist yet. rabbit-tap binds every exchange it can, logs the ones it couldn't, and retries those every minute.
+- **Missing exchanges don't block the rest.** Exchanges are usually created by their publishers on first connect, so some may not exist yet. rabbit-tap binds every exchange it can, logs the ones it couldn't, and retries those every minute. (When it taps every exchange, it binds them as they appear instead; see below.)
 - **Only one instance reads a queue.** It consumes exclusively, so a second rabbit-tap pointed at the same queue is refused (and keeps retrying) rather than taking half the messages.
 
-The queue name is `rabbit-tap.<hash>`, where the hash covers the bindings, `QUEUE_EXPIRES` and `QUEUE_MAX_LENGTH`. Changing any of them moves rabbit-tap to a fresh queue rather than keeping stale bindings or failing on arguments RabbitMQ won't change in place. The old queue then expires on its own. Messages published during the switch go to the old queue and are not read. Set `RABBITMQ_QUEUE` to choose the name yourself. You then have to delete the queue yourself after changing those settings.
+A binding that matches everything (`#` on a topic exchange) leaves no message on that exchange unroutable. So a publisher using the `mandatory` flag no longer gets unroutable messages returned while rabbit-tap is bound, and an exchange's alternate exchange no longer receives any, unless rabbit-tap mirrors its bindings instead, as it does when it taps every exchange.
+
+The queue name is `rabbit-tap.<hash>`, where the hash covers the bindings (or, when tapping every exchange, just that), `QUEUE_EXPIRES` and `QUEUE_MAX_LENGTH`. Changing any of them moves rabbit-tap to a fresh queue rather than keeping stale bindings or failing on arguments RabbitMQ won't change in place. The old queue then expires on its own. Messages published during the switch go to the old queue and are not read. Set `RABBITMQ_QUEUE` to choose the name yourself. You then have to delete the queue yourself after changing those settings.
+
+## Tapping every exchange
+
+Leave `RABBITMQ_EXCHANGES` unset and set `RABBITMQ_MANAGEMENT_URL` instead, and rabbit-tap taps every exchange in `RABBITMQ_URL`'s vhost:
+
+```bash
+RABBITMQ_URL='amqp://user:pass@rabbit:5672/vhost'
+RABBITMQ_MANAGEMENT_URL='http://rabbit:15672'
+```
+
+It lists the vhost's exchanges and bindings through the management API at start and every `DISCOVERY_INTERVAL` (30s). A new exchange is tapped at the next listing, and a deleted one drops out of the page's list. It only ever reads from the management API: bindings are made over AMQP with `RABBITMQ_URL`'s permissions, as they are with `RABBITMQ_EXCHANGES`. The management API's credentials are the URL's own (`http://user:pass@rabbit:15672`) or else `RABBITMQ_URL`'s; the user needs at least the `monitoring` tag, or `management` with access to the vhost.
+
+Each exchange is tapped so that every message it routes is seen, without changing where any message goes for anyone else:
+
+- **Topic, fanout and headers exchanges** get one binding that matches everything.
+- **Direct exchanges** can't be bound to everything, so rabbit-tap binds the same keys the exchange's other bindings use. That sees every message the exchange delivers anywhere; a message no binding matches was dropped by RabbitMQ anyway.
+- **Exchanges with an alternate exchange** are mirrored the same way, whatever their type, so that unroutable messages still reach the alternate exchange, and are seen there.
+- **Delayed-message exchanges** are tapped as their `x-delayed-type`.
+- **Not tapped:** exchanges that route each message to only one queue (consistent hash, random), where a binding would take messages away from their consumers; the default exchange, which can't be bound to; and `amq.rabbitmq.*`. For the firehose, set `RABBITMQ_EXCHANGES` as below. Each skipped exchange is logged once, with why.
+
+While tapping every exchange, rabbit-tap owns its queue's bindings: at each listing it binds what's missing and removes any binding it no longer wants, including ones it didn't make. If the management API can't be reached, the queue keeps the bindings it has, and rabbit-tap tries again at the next interval.
+
+`RABBITMQ_EXCHANGES` takes priority: when it is set, the management API is not configured or contacted at all, so rabbit-tap can run without management credentials.
 
 ## How much it can take
 
@@ -68,7 +93,9 @@ docker build -t rabbit-tap .
 | Variable | Default | |
 |---|---|---|
 | `RABBITMQ_URL` | (required) | AMQP URL, including credentials and vhost. |
-| `RABBITMQ_EXCHANGES` | (required) | Comma-separated `exchange[:bindingKey]`. The key defaults to `#` (everything on a topic exchange); fanout exchanges ignore it. Example: `events:order.*,audit`. |
+| `RABBITMQ_EXCHANGES` | (this or `RABBITMQ_MANAGEMENT_URL`) | Comma-separated `exchange[:bindingKey]`. The key defaults to `#` (everything on a topic exchange); fanout exchanges ignore it. Example: `events:order.*,audit`. Takes priority over `RABBITMQ_MANAGEMENT_URL`. |
+| `RABBITMQ_MANAGEMENT_URL` | (this or `RABBITMQ_EXCHANGES`) | The management API, e.g. `http://rabbit:15672`, to tap every exchange in the vhost. Used only when `RABBITMQ_EXCHANGES` is unset. Credentials are the URL's own or else `RABBITMQ_URL`'s. See "Tapping every exchange". |
+| `DISCOVERY_INTERVAL` | `30s` | How often the management API is asked for the exchanges, when tapping every exchange. |
 | `DATA_DIR` | `/data` | Where `events.db` (SQLite) lives. Mount a persistent volume here. |
 | `RETENTION` | `48h` | How long events are kept. A Go duration such as `48h` or `90m`. Pruned at start and every 10 minutes. |
 | `MAX_EVENTS` | `100` | How many events the page shows at once, newest first, and the most one `GET /api/events` returns. Older events are still stored until `RETENTION`. |
@@ -101,7 +128,7 @@ rabbit-tap reads the original exchange and routing key from the trace headers, s
 
 | | |
 |---|---|
-| `GET /api/config` | `{ maxEvents, exchanges }`: `MAX_EVENTS` and the configured exchanges in order, which the UI reads once to size its list and give each exchange its colour. |
+| `GET /api/config` | `{ maxEvents, exchanges }`: `MAX_EVENTS` and the configured exchanges in order (or, when tapping every exchange, those tapped now, sorted), which the UI reads once to size its list and give each exchange its colour. |
 | `GET /api/events?limit=<n>&before=<id>&after=<id>` | Event summaries (with a body preview), newest first. `limit` defaults to, and is capped at, `MAX_EVENTS`. |
 | `GET /api/events/{id}` | One event, with its full `body`. |
 | `GET /api/stats` | Events per exchange per minute over the past hour: `{ from, to, bucketMs, exchanges, buckets: [{ start, counts }] }`, `exchanges` being those with at least one event in the hour, and every bucket counting each of them. Times are unix milliseconds; the last bucket is the minute in progress. |
@@ -123,6 +150,11 @@ cd web && pnpm install && pnpm dev
 (cd web && pnpm generate) && cp -r web/.output/public/. ui/dist/ && CGO_ENABLED=0 go build -o rabbit-tap .
 ```
 
-`pnpm typecheck` in `web/` type-checks the UI, and `go vet ./...` checks the server.
+`pnpm typecheck` in `web/` type-checks the UI, `go vet ./...` checks the server, and `go test ./...` tests it. The test of tapping every exchange runs against a real broker only when `RABBITMQ_TEST_URL` and `RABBITMQ_TEST_MANAGEMENT_URL` are set, and declares throwaway exchanges in its vhost:
+
+```bash
+docker run -d -p 5672:5672 -p 15672:15672 rabbitmq:4-management
+RABBITMQ_TEST_URL=amqp://guest:guest@localhost:5672/ RABBITMQ_TEST_MANAGEMENT_URL=http://localhost:15672 go test ./...
+```
 
 Every push to a branch builds the image and pushes it to `ghcr.io/forthfoundry/rabbit-tap`, tagged with the commit SHA and the branch name (`.github/workflows/image.yml`).

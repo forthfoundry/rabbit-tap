@@ -6,8 +6,8 @@
 // colour explicitly:
 //
 // - the configured exchanges take the first slots, in configuration order (GET /api/config, read
-//   before anything is drawn);
-// - any other (seen through the firehose) takes the next free slot when this browser first meets
+//   before anything is drawn), or when every exchange is tapped, those tapped as the page loads;
+// - any other (seen through the firehose, or tapped since the page loaded) takes the next free slot when this browser first meets
 //   it. Those are remembered in localStorage, so an exchange keeps its colour across reloads rather
 //   than depending on whether the chart or the table happened to load first.
 //

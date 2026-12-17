@@ -28,11 +28,11 @@ type rawEvent struct {
 const firehoseExchange = "amq.rabbitmq.trace"
 
 // runConsumer keeps a connection open, reconnecting with backoff, until ctx ends.
-func runConsumer(ctx context.Context, cfg config, out chan<- rawEvent) {
+func runConsumer(ctx context.Context, cfg config, b binder, out chan<- rawEvent) {
 	backoff := time.Second
 	for ctx.Err() == nil {
 		started := time.Now()
-		err := consumeOnce(ctx, cfg, out)
+		err := consumeOnce(ctx, cfg, b, out)
 		if ctx.Err() != nil {
 			return
 		}
@@ -50,7 +50,7 @@ func runConsumer(ctx context.Context, cfg config, out chan<- rawEvent) {
 	}
 }
 
-func consumeOnce(ctx context.Context, cfg config, out chan<- rawEvent) error {
+func consumeOnce(ctx context.Context, cfg config, b binder, out chan<- rawEvent) error {
 	conn, err := amqp.DialConfig(cfg.rabbitURL, amqp.Config{
 		Heartbeat:  10 * time.Second,
 		Properties: amqp.Table{"connection_name": "rabbit-tap"},
@@ -79,10 +79,6 @@ func consumeOnce(ctx context.Context, cfg config, out chan<- rawEvent) error {
 	if err != nil {
 		return fmt.Errorf("declare queue %q (if its arguments changed, delete it or set RABBITMQ_QUEUE to a new name): %w", cfg.queueName, err)
 	}
-	// Exchanges are declared by their publishers when they first connect, so some may not exist
-	// yet. Those are skipped, and retried every minute, rather than holding up the rest.
-	pending := bindAll(conn, q.Name, cfg.taps)
-
 	// Messages are acknowledged only after they are committed to SQLite (see runWriter), so a
 	// crash re-delivers rather than loses them. The prefetch bounds how many are in flight.
 	if err := ch.Qos(1000, 0, false); err != nil {
@@ -95,23 +91,20 @@ func consumeOnce(ctx context.Context, cfg config, out chan<- rawEvent) error {
 	if err != nil {
 		return fmt.Errorf("consume: %w", err)
 	}
-	slog.Info("rabbitmq connected", "queue", q.Name, "waiting", q.Messages,
-		"bound", len(cfg.taps)-len(pending), "pending", len(pending))
+	slog.Info("rabbitmq connected", "queue", q.Name, "waiting", q.Messages)
+
+	// The bindings are kept alongside, so that binding (or asking the management API which
+	// exchanges there are) never holds up the messages. Canceled, by the defer, as the connection
+	// ends.
+	bindCtx, stopBinding := context.WithCancel(ctx)
+	defer stopBinding()
+	go b.run(bindCtx, conn, q.Name)
 
 	closed := conn.NotifyClose(make(chan *amqp.Error, 1))
-	retry := time.NewTicker(time.Minute)
-	defer retry.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-retry.C:
-			if len(pending) > 0 {
-				pending = bindAll(conn, q.Name, pending)
-				if len(pending) == 0 {
-					slog.Info("all exchanges bound")
-				}
-			}
 		case e := <-closed:
 			return fmt.Errorf("connection closed: %v", e)
 		case d, ok := <-deliveries:
@@ -129,31 +122,6 @@ func consumeOnce(ctx context.Context, cfg config, out chan<- rawEvent) error {
 			}
 		}
 	}
-}
-
-// bindAll binds the queue to each tap and returns the ones that failed, to retry later. Each
-// bind gets its own channel, because a failed bind (such as a 404 for a missing exchange) closes
-// the channel it was made on.
-func bindAll(conn *amqp.Connection, queue string, taps []tap) []tap {
-	var failed []tap
-	for _, t := range taps {
-		if err := bindOne(conn, queue, t); err != nil {
-			slog.Warn("exchange not bound; retrying every minute", "exchange", t.exchange, "key", t.bindingKey, "err", err)
-			failed = append(failed, t)
-		} else {
-			slog.Debug("bound", "exchange", t.exchange)
-		}
-	}
-	return failed
-}
-
-func bindOne(conn *amqp.Connection, queue string, t tap) error {
-	ch, err := conn.Channel()
-	if err != nil {
-		return err
-	}
-	defer ch.Close()
-	return ch.QueueBind(queue, t.bindingKey, t.exchange, false, nil)
 }
 
 func toRawEvent(d amqp.Delivery) rawEvent {

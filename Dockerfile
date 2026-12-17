@@ -6,6 +6,9 @@
 #     -e RABBITMQ_EXCHANGES='events:#,audit' \
 #     rabbit-tap
 #
+# or, to tap every exchange in the vhost, RABBITMQ_MANAGEMENT_URL=http://rabbit:15672 in place of
+# RABBITMQ_EXCHANGES.
+#
 # Configuration is read from the environment at start; see README.md.
 
 # --- UI: Nuxt, generated to static files --------------------------------------------------------

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -20,11 +21,16 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	amqp "github.com/rabbitmq/amqp091-go"
 )
 
 type config struct {
-	rabbitURL    string
+	rabbitURL string
+	// taps is RABBITMQ_EXCHANGES. When it is empty, management is set, and every exchange the
+	// management API lists is tapped instead (see discovery.go).
 	taps         []tap
+	management   *managementConfig
 	dataDir      string
 	listenAddr   string
 	retention    time.Duration
@@ -44,11 +50,19 @@ type tap struct {
 	bindingKey string
 }
 
-// exchanges is the configured exchanges, in order, each once (one may have several binding keys).
-func (c config) exchanges() []string {
+// managementConfig is how to reach RabbitMQ's management API, to list the exchanges to tap.
+type managementConfig struct {
+	url            *url.URL // without credentials
+	user, password string
+	vhost          string // RABBITMQ_URL's
+	interval       time.Duration
+}
+
+// tapExchanges is the taps' exchanges, in order, each once (one may have several binding keys).
+func tapExchanges(taps []tap) []string {
 	out := []string{}
 	seen := map[string]bool{}
-	for _, t := range c.taps {
+	for _, t := range taps {
 		if !seen[t.exchange] {
 			seen[t.exchange] = true
 			out = append(out, t.exchange)
@@ -72,9 +86,15 @@ func loadConfig() (config, error) {
 		return c, errors.New("RABBITMQ_URL is required, e.g. amqp://user:pass@rabbit:5672/vhost")
 	}
 
+	// RABBITMQ_EXCHANGES takes priority: set, the management API is neither configured nor asked,
+	// so rabbit-tap runs without its credentials.
 	raw := os.Getenv("RABBITMQ_EXCHANGES")
 	if strings.TrimSpace(raw) == "" {
-		return c, errors.New(`RABBITMQ_EXCHANGES is required, e.g. "events:#,audit" or "amq.rabbitmq.trace:publish.#" for the firehose`)
+		m, err := loadManagementConfig(c.rabbitURL)
+		if err != nil {
+			return c, err
+		}
+		c.management = m
 	}
 	for _, part := range strings.Split(raw, ",") {
 		part = strings.TrimSpace(part)
@@ -130,6 +150,9 @@ func loadConfig() (config, error) {
 		}
 		c.queueMaxLength = n
 	}
+	if c.management == nil && len(c.taps) == 0 {
+		return c, errors.New("RABBITMQ_EXCHANGES names no exchange")
+	}
 	c.queueName = os.Getenv("RABBITMQ_QUEUE")
 	if c.queueName == "" {
 		c.queueName = defaultQueueName(c)
@@ -137,14 +160,55 @@ func loadConfig() (config, error) {
 	return c, nil
 }
 
+// loadManagementConfig reads RABBITMQ_MANAGEMENT_URL and DISCOVERY_INTERVAL, for tapping every
+// exchange when RABBITMQ_EXCHANGES is unset. The credentials are the URL's own, or else
+// RABBITMQ_URL's; the vhost is always RABBITMQ_URL's, since that is where the queue is.
+func loadManagementConfig(rabbitURL string) (*managementConfig, error) {
+	raw := os.Getenv("RABBITMQ_MANAGEMENT_URL")
+	if raw == "" {
+		return nil, errors.New(`set RABBITMQ_EXCHANGES to the exchanges to tap, e.g. "events:#,audit" ` +
+			`("amq.rabbitmq.trace:publish.#" for the firehose), or RABBITMQ_MANAGEMENT_URL, ` +
+			`e.g. http://rabbit:15672, to tap every exchange in the vhost`)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		// Not quoted: it may hold a password.
+		return nil, errors.New("RABBITMQ_MANAGEMENT_URL is not an http(s) URL like http://rabbit:15672")
+	}
+	amqpURI, err := amqp.ParseURI(rabbitURL)
+	if err != nil {
+		return nil, errors.New("RABBITMQ_URL is not an AMQP URL like amqp://user:pass@rabbit:5672/vhost")
+	}
+	m := &managementConfig{user: amqpURI.Username, password: amqpURI.Password, vhost: amqpURI.Vhost, interval: 30 * time.Second}
+	if u.User != nil {
+		m.user = u.User.Username()
+		m.password, _ = u.User.Password()
+	}
+	u.User = nil
+	m.url = u
+	if v := os.Getenv("DISCOVERY_INTERVAL"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < time.Second {
+			return nil, fmt.Errorf("DISCOVERY_INTERVAL %q is not a duration of at least 1s, like 30s", v)
+		}
+		m.interval = d
+	}
+	return m, nil
+}
+
 // defaultQueueName derives the queue name from everything that is fixed when the queue is
 // declared: its bindings and its arguments. Change any of them and rabbit-tap starts on a fresh
 // queue, rather than keeping stale bindings or failing on arguments that no longer match; the
-// old queue, now unused, expires on its own after QUEUE_EXPIRES.
+// old queue, now unused, expires on its own after QUEUE_EXPIRES. Discovered bindings change as
+// exchanges come and go, and are kept up to date on the queue itself, so discovery names its
+// queue by the mode alone.
 func defaultQueueName(c config) string {
-	parts := make([]string, 0, len(c.taps)+2)
+	parts := make([]string, 0, len(c.taps)+3)
 	for _, t := range c.taps {
 		parts = append(parts, t.exchange+"\x00"+t.bindingKey)
+	}
+	if c.management != nil {
+		parts = append(parts, "\x00discover")
 	}
 	sort.Strings(parts)
 	parts = append(parts, c.queueExpires.String(), strconv.Itoa(c.queueMaxLength))
@@ -211,11 +275,19 @@ func main() {
 
 	go runWriter(ctx, store, hub, act, incoming)
 	go runRetention(ctx, store, cfg.retention)
-	go runConsumer(ctx, cfg, incoming)
+	var b binder = staticTaps{taps: cfg.taps}
+	if cfg.management != nil {
+		b = newDiscovery(cfg.management)
+		slog.Info("tapping every exchange the management API lists", "api", cfg.management.url.Redacted(),
+			"vhost", cfg.management.vhost, "every", cfg.management.interval.String())
+	} else if os.Getenv("RABBITMQ_MANAGEMENT_URL") != "" {
+		slog.Info("RABBITMQ_EXCHANGES is set, so RABBITMQ_MANAGEMENT_URL is not used")
+	}
+	go runConsumer(ctx, cfg, b, incoming)
 
 	srv := &http.Server{
 		Addr:              cfg.listenAddr,
-		Handler:           newServer(store, hub, act, cfg.exchanges(), cfg.maxEvents),
+		Handler:           newServer(store, hub, act, b.exchanges, cfg.maxEvents),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
