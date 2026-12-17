@@ -199,13 +199,23 @@ func main() {
 	hub := newHub()
 	incoming := make(chan rawEvent, 1024)
 
-	go runWriter(ctx, store, hub, incoming, cfg.maxBodyBytes)
+	// The newest id stored before the writer starts: the events up to it are counted for the
+	// activity chart from the database, in the background, and every later one by the writer.
+	seedUpTo, err := store.MaxID(ctx)
+	if err != nil {
+		slog.Error("read store", "err", err)
+		os.Exit(1)
+	}
+	act := newActivity(statsBucket, statsWindow)
+	go act.seed(ctx, store, seedUpTo)
+
+	go runWriter(ctx, store, hub, act, incoming)
 	go runRetention(ctx, store, cfg.retention)
 	go runConsumer(ctx, cfg, incoming)
 
 	srv := &http.Server{
 		Addr:              cfg.listenAddr,
-		Handler:           newServer(store, hub, cfg.exchanges(), cfg.maxEvents),
+		Handler:           newServer(store, hub, act, cfg.exchanges(), cfg.maxEvents),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {

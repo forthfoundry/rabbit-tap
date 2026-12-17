@@ -15,7 +15,10 @@ type rawEvent struct {
 	exchange    string
 	routingKey  string
 	contentType string
-	body        []byte
+	body        []byte // as stored: cut to MAX_BODY_BYTES
+	size        int    // the body's size as received
+	truncated   bool
+	preview     string
 
 	// Where to acknowledge it once it is stored.
 	acker amqp.Acknowledger
@@ -115,7 +118,10 @@ func consumeOnce(ctx context.Context, cfg config, out chan<- rawEvent) error {
 			if !ok {
 				return fmt.Errorf("delivery channel closed")
 			}
+			// The preview is made here rather than by the writer: it is most of the work of storing
+			// an event, and here it runs alongside the writer's SQLite work instead of before it.
 			ev := toRawEvent(d)
+			ev.prepare(cfg.maxBodyBytes)
 			select {
 			case out <- ev:
 			case <-ctx.Done():
@@ -181,4 +187,13 @@ func toRawEvent(d amqp.Delivery) rawEvent {
 		}
 	}
 	return ev
+}
+
+// prepare cuts the body to maxBody, recording its size as received, and makes its preview.
+func (r *rawEvent) prepare(maxBody int) {
+	r.size = len(r.body)
+	if len(r.body) > maxBody {
+		r.body, r.truncated = r.body[:maxBody], true
+	}
+	r.preview = makePreview(r.body)
 }
