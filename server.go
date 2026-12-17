@@ -39,18 +39,20 @@ type statsResponse struct {
 type configResponse struct {
 	// MaxEvents is how many events the page holds (MAX_EVENTS).
 	MaxEvents int `json:"maxEvents"`
-	// Exchanges is the configured exchanges, in configuration order. The UI gives each its colour
-	// by this order, so an exchange keeps its colour whichever others are active.
+	// Exchanges is the configured exchanges, in configuration order, or when every exchange is
+	// tapped, those tapped now, sorted. The UI gives each its colour by this order, so an exchange
+	// keeps its colour whichever others are active.
 	Exchanges []string `json:"exchanges"`
 }
 
-// newServer routes the API and the UI. monitored is the configured exchanges, in configuration
-// order, without duplicates. maxEvents caps every list the API returns (MAX_EVENTS).
-func newServer(s *store, h *hub, a *activity, monitored []string, maxEvents int) http.Handler {
+// newServer routes the API and the UI. monitored gives the exchanges tapped, without duplicates:
+// in configuration order, or sorted when they are discovered, and then changing as exchanges come
+// and go. maxEvents caps every list the API returns (MAX_EVENTS).
+func newServer(s *store, h *hub, a *activity, monitored func() []string, maxEvents int) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, configResponse{MaxEvents: maxEvents, Exchanges: monitored})
+		writeJSON(w, configResponse{MaxEvents: maxEvents, Exchanges: monitored()})
 	})
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -102,7 +104,7 @@ func newServer(s *store, h *hub, a *activity, monitored []string, maxEvents int)
 		to := time.Now().Truncate(statsBucket).Add(statsBucket)
 		from := to.Add(-statsWindow)
 		buckets := a.counts(from, to)
-		exchanges := statsExchanges(monitored, buckets)
+		exchanges := statsExchanges(monitored(), buckets)
 		for _, b := range buckets {
 			for _, ex := range exchanges {
 				b.Counts[ex] += 0 // a zero for every exchange with nothing in this bucket
