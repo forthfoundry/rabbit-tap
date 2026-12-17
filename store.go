@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -32,19 +33,31 @@ type Event struct {
 	Body        *string `json:"body,omitempty"`
 }
 
+// store keeps two pools on the same file. Every write (inserts, retention) goes through w, which has
+// exactly one connection; every read the HTTP API makes goes through r. They are kept apart so that
+// readers, however many and however slow, can never take the connection the writer needs: with one
+// shared pool, a few slow reads (four open tabs each asking for the past hour's counts) held every
+// connection, and ingest stalled until they finished. WAL mode lets the readers and the writer work
+// on the file at the same time; SQLite allows only one writer at a time anyway, so a single writing
+// connection also queues writes in Go rather than having them fail with SQLITE_BUSY.
 type store struct {
-	db *sql.DB
+	w *sql.DB
+	r *sql.DB
 }
 
 func openStore(path string) (*store, error) {
 	dsn := "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)" +
 		"&_pragma=busy_timeout(5000)&_pragma=cache_size(-4000)&_pragma=auto_vacuum(INCREMENTAL)"
-	db, err := sql.Open("sqlite", dsn)
+	w, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(4)
-	_, err = db.Exec(`
+	w.SetMaxOpenConns(1)
+	// The one connection is kept open, rather than reopened after it has idled, so the writer never
+	// waits on a reconnect.
+	w.SetMaxIdleConns(1)
+	w.SetConnMaxIdleTime(0)
+	_, err = w.Exec(`
 CREATE TABLE IF NOT EXISTS events (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   received_at  INTEGER NOT NULL,
@@ -58,17 +71,28 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_received_at ON events(received_at);`)
 	if err != nil {
-		db.Close()
+		w.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
-	return &store{db: db}, nil
+	// query_only makes a write through the readers' pool an error rather than a second writer.
+	r, err := sql.Open("sqlite", dsn+"&_pragma=query_only(1)")
+	if err != nil {
+		w.Close()
+		return nil, err
+	}
+	r.SetMaxOpenConns(4)
+	return &store{w: w, r: r}, nil
 }
 
-func (s *store) Close() error { return s.db.Close() }
+func (s *store) Close() error {
+	return errors.Join(s.r.Close(), s.w.Close())
+}
 
-// Insert writes a batch in one transaction and returns the stored summaries.
-func (s *store) Insert(ctx context.Context, batch []rawEvent, maxBody int) ([]Event, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+// Insert writes a batch in one transaction and returns the stored summaries. Everything that can
+// be worked out before the write (the truncated body, the preview) already has been, on the
+// consumer's goroutine (see prepare), so the writer spends its time only on SQLite.
+func (s *store) Insert(ctx context.Context, batch []rawEvent) ([]Event, error) {
+	tx, err := s.w.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -83,21 +107,17 @@ func (s *store) Insert(ctx context.Context, batch []rawEvent, maxBody int) ([]Ev
 
 	out := make([]Event, 0, len(batch))
 	for _, r := range batch {
-		body, truncated := r.body, false
-		if len(body) > maxBody {
-			body, truncated = body[:maxBody], true
-		}
 		ev := Event{
 			ReceivedAt:  r.receivedAt.UnixMilli(),
 			Exchange:    r.exchange,
 			RoutingKey:  r.routingKey,
 			ContentType: r.contentType,
-			Size:        len(r.body),
-			Truncated:   truncated,
-			Preview:     makePreview(body),
+			Size:        r.size,
+			Truncated:   r.truncated,
+			Preview:     r.preview,
 		}
 		res, err := stmt.ExecContext(ctx, ev.ReceivedAt, ev.Exchange, ev.RoutingKey, ev.ContentType,
-			ev.Size, truncated, ev.Preview, body)
+			ev.Size, ev.Truncated, ev.Preview, r.body)
 		if err != nil {
 			return nil, err
 		}
@@ -125,7 +145,7 @@ func (s *store) Recent(ctx context.Context, limit int, before, after int64) ([]E
 	q += ` ORDER BY id DESC LIMIT ?`
 	args = append(args, limit)
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.r.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +166,7 @@ func (s *store) Recent(ctx context.Context, limit int, before, after int64) ([]E
 func (s *store) Get(ctx context.Context, id int64) (*Event, error) {
 	var e Event
 	var body []byte
-	err := s.db.QueryRowContext(ctx, `SELECT `+summaryCols+`, body FROM events WHERE id = ?`, id).
+	err := s.r.QueryRowContext(ctx, `SELECT `+summaryCols+`, body FROM events WHERE id = ?`, id).
 		Scan(&e.ID, &e.ReceivedAt, &e.Exchange, &e.RoutingKey, &e.ContentType, &e.Size,
 			&e.Truncated, &e.Preview, &body)
 	if err == sql.ErrNoRows {
@@ -161,14 +181,14 @@ func (s *store) Get(ctx context.Context, id int64) (*Event, error) {
 }
 
 func (s *store) DeleteBefore(ctx context.Context, cutoff time.Time) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM events WHERE received_at < ?`, cutoff.UnixMilli())
+	res, err := s.w.ExecContext(ctx, `DELETE FROM events WHERE received_at < ?`, cutoff.UnixMilli())
 	if err != nil {
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
 	if n > 0 {
 		// Hand freed pages back to the filesystem so the file doesn't only ever grow.
-		_, _ = s.db.ExecContext(ctx, `PRAGMA incremental_vacuum`)
+		_, _ = s.w.ExecContext(ctx, `PRAGMA incremental_vacuum`)
 	}
 	return n, nil
 }
@@ -177,8 +197,11 @@ func (s *store) DeleteBefore(ctx context.Context, cutoff time.Time) (int64, erro
 // whitespace collapsed otherwise, cut to previewChars characters.
 func makePreview(body []byte) string {
 	head := body
+	// Compact validates as it goes and writes nothing unless the whole body is valid JSON, so a
+	// separate json.Valid pass would only read the body twice. This is most of the cost of storing
+	// an event, which is why it runs on the consumer's goroutine rather than the writer's.
 	var buf bytes.Buffer
-	if json.Valid(body) && json.Compact(&buf, body) == nil {
+	if json.Compact(&buf, body) == nil {
 		head = buf.Bytes()
 	}
 	if len(head) > previewChars*4 {
@@ -216,14 +239,14 @@ func settle(batch []rawEvent, ok bool) {
 
 // runWriter batches incoming events into transactions and announces each stored
 // event to live subscribers.
-func runWriter(ctx context.Context, s *store, h *hub, in <-chan rawEvent, maxBody int) {
+func runWriter(ctx context.Context, s *store, h *hub, a *activity, in <-chan rawEvent) {
 	const maxBatch = 256
 	batch := make([]rawEvent, 0, maxBatch)
 	flush := func() {
 		if len(batch) == 0 {
 			return
 		}
-		stored, err := s.Insert(context.Background(), batch, maxBody)
+		stored, err := s.Insert(context.Background(), batch)
 		if err != nil {
 			// Hand the messages back to the queue and pause, rather than spin on a broken disk.
 			slog.Error("store batch; requeueing", "err", err, "events", len(batch))
@@ -233,6 +256,7 @@ func runWriter(ctx context.Context, s *store, h *hub, in <-chan rawEvent, maxBod
 			return
 		}
 		settle(batch, true)
+		a.add(stored)
 		for _, e := range stored {
 			h.publish(e)
 		}
@@ -262,37 +286,42 @@ type ExchangeCounts struct {
 	Counts map[string]int64 `json:"counts"`
 }
 
-// CountsByExchange returns one bucket of bucketWidth for every step from `from` up to `to`,
-// oldest first, each with the number of events per exchange. Buckets and exchanges with no events
-// are left out of the counts; the caller fills in zeros for the exchanges it wants shown.
-func (s *store) CountsByExchange(ctx context.Context, from, to time.Time, bucketWidth time.Duration) ([]ExchangeCounts, error) {
+// MaxID is the id of the newest stored event, or 0 when there are none.
+func (s *store) MaxID(ctx context.Context) (int64, error) {
+	var id int64
+	err := s.r.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM events`).Scan(&id)
+	return id, err
+}
+
+// CountsByExchange counts the events with an id up to upTo that were received at or after from,
+// per bucketWidth since from and per exchange, keyed by each bucket's start in unix milliseconds.
+// It is read once, at start, to seed the in-memory counts (see activity); nothing calls it per
+// request, since it reads every event in the window.
+func (s *store) CountsByExchange(ctx context.Context, from time.Time, bucketWidth time.Duration, upTo int64) (map[int64]map[string]int64, error) {
 	width := bucketWidth.Milliseconds()
 	start := from.UnixMilli()
-	n := int((to.UnixMilli() - start + width - 1) / width)
-	out := make([]ExchangeCounts, n)
-	for i := range out {
-		out[i] = ExchangeCounts{Start: start + int64(i)*width, Counts: map[string]int64{}}
-	}
-	// The range on received_at is served by events_received_at; the grouping happens in SQLite, so
-	// a busy hour costs one pass over its index entries rather than shipping rows to Go.
-	rows, err := s.db.QueryContext(ctx, `
-SELECT (received_at - ?) / ? AS bucket, exchange, COUNT(*)
+	// The range on received_at is served by events_received_at, whose entries carry the id; the
+	// grouping happens in SQLite, so the window costs one pass rather than shipping rows to Go.
+	rows, err := s.r.QueryContext(ctx, `
+SELECT ? + ((received_at - ?) / ?) * ? AS bucket, exchange, COUNT(*)
 FROM events
-WHERE received_at >= ? AND received_at < ?
-GROUP BY bucket, exchange`, start, width, start, to.UnixMilli())
+WHERE received_at >= ? AND id <= ?
+GROUP BY bucket, exchange`, start, start, width, width, start, upTo)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	out := map[int64]map[string]int64{}
 	for rows.Next() {
 		var bucket, count int64
 		var exchange string
 		if err := rows.Scan(&bucket, &exchange, &count); err != nil {
 			return nil, err
 		}
-		if bucket >= 0 && bucket < int64(n) {
-			out[bucket].Counts[exchange] = count
+		if out[bucket] == nil {
+			out[bucket] = map[string]int64{}
 		}
+		out[bucket][exchange] = count
 	}
 	return out, rows.Err()
 }

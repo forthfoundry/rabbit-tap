@@ -33,7 +33,13 @@ const error = ref(false)
 
 const { ready: configReady } = useTapConfig()
 
+// At most one request at a time: a poll that comes round while the last is still waiting is
+// skipped, so a slow server is never sent a growing pile of requests from one tab.
+let inFlight = false
+
 async function load() {
+  if (inFlight) return
+  inFlight = true
   try {
     // Colours are given in configuration order, so the configuration comes first.
     await configReady
@@ -41,6 +47,8 @@ async function load() {
     error.value = false
   } catch {
     error.value = true
+  } finally {
+    inFlight = false
   }
 }
 

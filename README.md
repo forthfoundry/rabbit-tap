@@ -45,6 +45,12 @@ rabbit-tap reads from its own durable queue, bound to each configured exchange. 
 
 The queue name is `rabbit-tap.<hash>`, where the hash covers the bindings, `QUEUE_EXPIRES` and `QUEUE_MAX_LENGTH`. Changing any of them moves rabbit-tap to a fresh queue rather than keeping stale bindings or failing on arguments RabbitMQ won't change in place. The old queue then expires on its own. Messages published during the switch go to the old queue and are not read. Set `RABBITMQ_QUEUE` to choose the name yourself. You then have to delete the queue yourself after changing those settings.
 
+## How much it can take
+
+One rabbit-tap stores roughly 30,000 messages a second with 1 KB bodies, 45,000 with 256 B, 20,000 with 4 KB, 8,000 with 16 KB and 3,000 with 64 KB. Those figures come from emptying a preloaded queue on 4 vCPUs shared with the broker, on a fast local disk; a slower volume lowers the larger sizes most. Past that rate, messages wait in its queue (up to `QUEUE_MAX_LENGTH`) and are stored when the rate drops. Open pages don't slow it down: the writer has a SQLite connection of its own, and the chart's counts are kept in memory.
+
+A page keeps up with about 10,000 messages a second, depending on the browser and machine. A page that falls more than 8,192 events behind is disconnected and reconnects, picking up from the latest. Nothing is lost, since everything is still stored.
+
 ## Running
 
 The image runs as the distroless `nonroot` user (uid 65532) and keeps its database in `/data`. Mount a persistent volume there.
@@ -85,7 +91,7 @@ rabbit-tap reads the original exchange and routing key from the trace headers, s
 
 ## The page
 
-- At the top, a stacked bar chart of events per exchange per minute over the past hour, counted by the server over everything stored (not just the rows on the page). Only exchanges with at least one event in the hour are drawn; hover a bar for each one's count that minute. Each exchange has the same colour in the chart and in the table's exchange badges. It refreshes every 30 seconds while open, and not while paused. Collapse it with its header; the page remembers that in a cookie.
+- At the top, a stacked bar chart of events per exchange per minute over the past hour, counted by the server over everything stored (not just the rows on the page). The server keeps these counts in memory as it stores events, reading the database once at start for the events stored before. Only exchanges with at least one event in the hour are drawn; hover a bar for each one's count that minute. Each exchange has the same colour in the chart and in the table's exchange badges. It refreshes every 30 seconds while open, and not while paused. Collapse it with its header; the page remembers that in a cookie.
 - Newest first, updated live over Server-Sent Events. It holds at most the latest `MAX_EVENTS` (100) events; older ones drop off the page but stay in the database.
 - **Pause** freezes the table while you look at something, and counts what arrives meanwhile. **Resume** reloads the latest `MAX_EVENTS`.
 - The filter box filters the rows on the page.

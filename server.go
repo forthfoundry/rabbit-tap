@@ -46,7 +46,7 @@ type configResponse struct {
 
 // newServer routes the API and the UI. monitored is the configured exchanges, in configuration
 // order, without duplicates. maxEvents caps every list the API returns (MAX_EVENTS).
-func newServer(s *store, h *hub, monitored []string, maxEvents int) http.Handler {
+func newServer(s *store, h *hub, a *activity, monitored []string, maxEvents int) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
@@ -89,16 +89,19 @@ func newServer(s *store, h *hub, monitored []string, maxEvents int) http.Handler
 		writeJSON(w, e)
 	})
 
-	// GET /api/stats — events per exchange per minute over the past hour, counted in SQLite.
+	// GET /api/stats — events per exchange per minute over the past hour, from the counts kept in
+	// memory (see activity), so a request costs the same however busy the hour was.
 	mux.HandleFunc("GET /api/stats", func(w http.ResponseWriter, r *http.Request) {
+		// Until the events stored before start are counted, the counts would be short.
+		select {
+		case <-a.seeded:
+		case <-r.Context().Done():
+			return
+		}
 		// Buckets are aligned to the minute, and the last one is the minute in progress.
 		to := time.Now().Truncate(statsBucket).Add(statsBucket)
 		from := to.Add(-statsWindow)
-		buckets, err := s.CountsByExchange(r.Context(), from, to, statsBucket)
-		if err != nil {
-			httpError(w, err)
-			return
-		}
+		buckets := a.counts(from, to)
 		exchanges := statsExchanges(monitored, buckets)
 		for _, b := range buckets {
 			for _, ex := range exchanges {
@@ -284,8 +287,15 @@ type subscriber struct{ ch chan Event }
 
 func newHub() *hub { return &hub{subs: map[*subscriber]struct{}{}} }
 
+// subscriberBuffer is how many stored events a stream may fall behind before it is dropped. The
+// writer publishes a whole batch (up to 256) at once, so the buffer must hold many batches: when it
+// was one batch's size, a single batch arriving before the last was sent dropped the stream, and
+// above about 15,000 events a second the page was disconnected every few seconds. An Event is a
+// summary with a preview of at most 400 characters, so a full buffer is a few MB.
+const subscriberBuffer = 8192
+
 func (h *hub) subscribe() *subscriber {
-	s := &subscriber{ch: make(chan Event, 256)}
+	s := &subscriber{ch: make(chan Event, subscriberBuffer)}
 	h.mu.Lock()
 	h.subs[s] = struct{}{}
 	h.mu.Unlock()
