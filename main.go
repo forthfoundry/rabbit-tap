@@ -85,6 +85,12 @@ func loadConfig() (config, error) {
 	if c.rabbitURL == "" {
 		return c, errors.New("RABBITMQ_URL is required, e.g. amqp://user:pass@rabbit:5672/vhost")
 	}
+	// Checked here rather than left to the consumer's dial, which would retry for ever and log the
+	// client's error each time: that quotes the URL, password and all. So the error isn't wrapped.
+	if _, err := amqp.ParseURI(c.rabbitURL); err != nil || misplacedUserinfo(c.rabbitURL) {
+		return c, errors.New("RABBITMQ_URL is not an AMQP URL like amqp://user:pass@rabbit:5672/vhost " +
+			"(percent-encode any special character in the username, password or vhost)")
+	}
 
 	// RABBITMQ_EXCHANGES takes priority: set, the management API is neither configured nor asked,
 	// so rabbit-tap runs without its credentials.
@@ -160,6 +166,14 @@ func loadConfig() (config, error) {
 	return c, nil
 }
 
+// misplacedUserinfo reports an unescaped "@" after the host of a URL. An unescaped "/", "?" or "#"
+// in a password can end the host early and still parse (amqp://user:12/pass@rabbit), which leaves
+// the rest of the password in the vhost or the management API's address, and both are logged.
+func misplacedUserinfo(raw string) bool {
+	u, err := url.Parse(raw)
+	return err != nil || strings.Contains(u.Opaque+u.EscapedPath()+u.RawQuery+u.EscapedFragment(), "@")
+}
+
 // loadManagementConfig reads RABBITMQ_MANAGEMENT_URL and DISCOVERY_INTERVAL, for tapping every
 // exchange when RABBITMQ_EXCHANGES is unset. The credentials are the URL's own, or else
 // RABBITMQ_URL's; the vhost is always RABBITMQ_URL's, since that is where the queue is.
@@ -171,7 +185,7 @@ func loadManagementConfig(rabbitURL string) (*managementConfig, error) {
 			`e.g. http://rabbit:15672, to tap every exchange in the vhost`)
 	}
 	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || misplacedUserinfo(raw) {
 		// Not quoted: it may hold a password.
 		return nil, errors.New("RABBITMQ_MANAGEMENT_URL is not an http(s) URL like http://rabbit:15672")
 	}

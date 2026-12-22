@@ -170,6 +170,50 @@ func TestConfigChoosesExchangesOverManagement(t *testing.T) {
 	}
 }
 
+// A malformed URL stops the start, and what is logged names the variable and never the password.
+func TestConfigRefusesMalformedURLsWithoutQuotingThem(t *testing.T) {
+	rests := []string{
+		"://alice:hunter2@bro ker:5672",
+		"://alice:hunter2@broker:56x72",
+		"://alice:hunter2#x@broker:5672",
+		"://alice:hunter2/x@broker:5672",
+		"://alice:hunter2?x@broker:5672",
+		"://alice:hunter2%zz@broker:5672",
+		"://alice:12/hunter2@broker:5672",
+		":/alice:hunter2@broker:5672",
+	}
+	check := func(variable, value string) {
+		t.Helper()
+		t.Setenv(variable, value)
+		_, err := loadConfig()
+		if err == nil {
+			t.Errorf("%s=%q was accepted", variable, value)
+			return
+		}
+		if msg := err.Error(); !strings.HasPrefix(msg, variable+" is not") || strings.Contains(msg, "hunter2") || strings.Contains(msg, "alice") {
+			t.Errorf("%s=%q: err = %v", variable, value, err)
+		}
+	}
+
+	t.Setenv("RABBITMQ_EXCHANGES", "events")
+	for _, rest := range rests {
+		check("RABBITMQ_URL", "amqp"+rest)
+	}
+	check("RABBITMQ_URL", "alice:hunter2@broker:5672")
+	check("RABBITMQ_URL", "http://alice:hunter2@broker:5672")
+
+	// An escaped "@" is a legitimate vhost.
+	t.Setenv("RABBITMQ_URL", "amqp://alice:hunter2@broker:5672/a%40b")
+	if _, err := loadConfig(); err != nil {
+		t.Errorf("err = %v", err)
+	}
+
+	t.Setenv("RABBITMQ_EXCHANGES", "")
+	for _, rest := range rests {
+		check("RABBITMQ_MANAGEMENT_URL", "http"+rest)
+	}
+}
+
 // TestDiscoveryAgainstRabbitMQ runs discovery against a real broker, with RABBITMQ_TEST_URL and
 // RABBITMQ_TEST_MANAGEMENT_URL set (a throwaway vhost: it declares exchanges and a queue in it).
 func TestDiscoveryAgainstRabbitMQ(t *testing.T) {
