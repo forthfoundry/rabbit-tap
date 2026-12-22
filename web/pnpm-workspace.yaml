@@ -8,3 +8,9 @@ blockExoticSubdeps: false
 permissions:
   '@tanstack/charts':
     skills: false
+# @mapbox/node-pre-gyp (through @vercel/nft, which traces the server build) asks for tar 7 even in its
+# latest release, 2.0.3, and tar's archive-handling advisories are fixed only in tar 8. nft uses
+# node-pre-gyp only to find a native binding's path, never to unpack one, so the major is safe here.
+# Drop this once node-pre-gyp asks for tar 8.0.2 or later itself.
+overrides:
+  '@mapbox/node-pre-gyp>tar': ^8.0.2
