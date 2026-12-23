@@ -157,4 +157,4 @@ docker run -d -p 5672:5672 -p 15672:15672 rabbitmq:4-management
 RABBITMQ_TEST_URL=amqp://guest:guest@localhost:5672/ RABBITMQ_TEST_MANAGEMENT_URL=http://localhost:15672 go test ./...
 ```
 
-Every push to a branch builds the image and pushes it to `ghcr.io/forthfoundry/rabbit-tap`, tagged with the commit SHA and the branch name (`.github/workflows/image.yml`).
+`.github/workflows/image.yml` builds and publishes the image on every push to a branch.
