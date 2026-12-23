@@ -10,12 +10,9 @@ import (
 // activity counts stored events per exchange per minute over the recent past, in memory, for
 // GET /api/stats.
 //
-// Counting them in SQLite on every request cost a pass over every event in the hour: seconds for a
-// few million, and more than the page's 30-second poll once an hour held about twenty million, so
-// open tabs piled requests up. The writer sees every event it stores, so it keeps the counts as it
-// goes, and the database is read once, at start, for the events stored before (seed). The counts
-// match the database's: an event is counted once it is committed, and an event stored twice
-// (redelivered after a crash between write and acknowledgement) is counted twice, as it is stored.
+// Counting them in SQLite per request would read every event in the hour, which takes longer than
+// the page's 30-second poll once there are tens of millions. So the writer counts each event once it
+// is committed, and the database is read only at start, for the events stored before (seed).
 type activity struct {
 	width time.Duration // a bucket's width
 	keep  time.Duration // how far back buckets are kept

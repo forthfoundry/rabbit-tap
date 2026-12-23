@@ -34,8 +34,8 @@ type statsResponse struct {
 	Buckets   []ExchangeCounts `json:"buckets"`
 }
 
-// configResponse is GET /api/config: what the UI needs of the server's configuration, read once
-// when the page loads. The UI is static files built once, so it can't take settings of its own.
+// configResponse is GET /api/config. The UI is static files built once, so it reads the settings it
+// needs from here when the page loads.
 type configResponse struct {
 	// MaxEvents is how many events the page holds (MAX_EVENTS).
 	MaxEvents int `json:"maxEvents"`
@@ -45,9 +45,9 @@ type configResponse struct {
 	Exchanges []string `json:"exchanges"`
 }
 
-// newServer routes the API and the UI. monitored gives the exchanges tapped, without duplicates:
-// in configuration order, or sorted when they are discovered, and then changing as exchanges come
-// and go. maxEvents caps every list the API returns (MAX_EVENTS).
+// newServer routes the API and the UI. monitored gives the exchanges tapped now, without
+// duplicates: in configuration order, or sorted when they are discovered. maxEvents caps every list
+// the API returns (MAX_EVENTS).
 func newServer(s *store, h *hub, a *activity, monitored func() []string, maxEvents int) http.Handler {
 	mux := http.NewServeMux()
 
@@ -91,8 +91,7 @@ func newServer(s *store, h *hub, a *activity, monitored func() []string, maxEven
 		writeJSON(w, e)
 	})
 
-	// GET /api/stats — events per exchange per minute over the past hour, from the counts kept in
-	// memory (see activity), so a request costs the same however busy the hour was.
+	// GET /api/stats — events per exchange per minute over the past hour (see activity).
 	mux.HandleFunc("GET /api/stats", func(w http.ResponseWriter, r *http.Request) {
 		// Until the events stored before start are counted, the counts would be short.
 		select {
@@ -195,9 +194,8 @@ func newServer(s *store, h *hub, a *activity, monitored func() []string, maxEven
 // statsExchanges is the exchanges the chart shows: those with at least one event in the window,
 // configured ones first in configuration order, then any other, sorted. (Colours don't depend on
 // this order: the UI assigns them from GET /api/config's list, so the table can match the chart.)
-// Others appear through the firehose, which labels each event with its real exchange. A quiet
-// exchange is left out rather than drawn at zero: with many configured, the empty series crowded
-// the chart and its tooltip.
+// Others appear through the firehose, which labels each event with its real exchange. Quiet
+// exchanges are left out because many empty series crowd the chart and its tooltip.
 func statsExchanges(monitored []string, buckets []ExchangeCounts) []string {
 	active := map[string]bool{}
 	for _, b := range buckets {
@@ -290,10 +288,9 @@ type subscriber struct{ ch chan Event }
 func newHub() *hub { return &hub{subs: map[*subscriber]struct{}{}} }
 
 // subscriberBuffer is how many stored events a stream may fall behind before it is dropped. The
-// writer publishes a whole batch (up to 256) at once, so the buffer must hold many batches: when it
-// was one batch's size, a single batch arriving before the last was sent dropped the stream, and
-// above about 15,000 events a second the page was disconnected every few seconds. An Event is a
-// summary with a preview of at most 400 characters, so a full buffer is a few MB.
+// writer publishes a whole batch (up to 256) at once, so the buffer must hold many batches, or a
+// busy broker disconnects the page every few seconds. An Event's preview is at most 400 characters,
+// so a full buffer is a few MB.
 const subscriberBuffer = 8192
 
 func (h *hub) subscribe() *subscriber {

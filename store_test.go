@@ -23,8 +23,8 @@ func raw(exchange string, at time.Time, body string) rawEvent {
 	return r
 }
 
-// The writer has a connection of its own: readers holding every connection of theirs, as slow
-// queries from several open tabs once did, must not stop an insert.
+// The writer has a connection of its own: readers holding every one of theirs must not stop an
+// insert.
 func TestReadersCannotBlockTheWriter(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()
