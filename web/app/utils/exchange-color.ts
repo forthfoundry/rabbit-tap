@@ -7,9 +7,8 @@
 //
 // - the configured exchanges take the first slots, in configuration order (GET /api/config, read
 //   before anything is drawn), or when every exchange is tapped, those tapped as the page loads;
-// - any other (seen through the firehose, or tapped since the page loaded) takes the next free slot when this browser first meets
-//   it. Those are remembered in localStorage, so an exchange keeps its colour across reloads rather
-//   than depending on whether the chart or the table happened to load first.
+// - any other (seen through the firehose, or tapped since the page loaded) takes the next free slot
+//   when this browser first meets it, remembered in localStorage so its colour survives reloads.
 //
 // Slots map onto UChart's own palette the way UChart does it: --ui-chart-1 to 6, then the same six
 // again as lighter tints, round after round.

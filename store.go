@@ -34,12 +34,9 @@ type Event struct {
 }
 
 // store keeps two pools on the same file. Every write (inserts, retention) goes through w, which has
-// exactly one connection; every read the HTTP API makes goes through r. They are kept apart so that
-// readers, however many and however slow, can never take the connection the writer needs: with one
-// shared pool, a few slow reads (four open tabs each asking for the past hour's counts) held every
-// connection, and ingest stalled until they finished. WAL mode lets the readers and the writer work
-// on the file at the same time; SQLite allows only one writer at a time anyway, so a single writing
-// connection also queues writes in Go rather than having them fail with SQLITE_BUSY.
+// exactly one connection; every read the HTTP API makes goes through r. With one shared pool, a few
+// slow reads could hold every connection and stall ingest. WAL mode lets both work on the file at
+// once, and a single writing connection queues writes in Go rather than failing with SQLITE_BUSY.
 type store struct {
 	w *sql.DB
 	r *sql.DB
@@ -53,8 +50,7 @@ func openStore(path string) (*store, error) {
 		return nil, err
 	}
 	w.SetMaxOpenConns(1)
-	// The one connection is kept open, rather than reopened after it has idled, so the writer never
-	// waits on a reconnect.
+	// Kept open while idle, so the writer never waits on a reconnect.
 	w.SetMaxIdleConns(1)
 	w.SetConnMaxIdleTime(0)
 	_, err = w.Exec(`
@@ -88,9 +84,8 @@ func (s *store) Close() error {
 	return errors.Join(s.r.Close(), s.w.Close())
 }
 
-// Insert writes a batch in one transaction and returns the stored summaries. Everything that can
-// be worked out before the write (the truncated body, the preview) already has been, on the
-// consumer's goroutine (see prepare), so the writer spends its time only on SQLite.
+// Insert writes a batch, already prepared (see rawEvent.prepare), in one transaction and returns
+// the stored summaries.
 func (s *store) Insert(ctx context.Context, batch []rawEvent) ([]Event, error) {
 	tx, err := s.w.BeginTx(ctx, nil)
 	if err != nil {
@@ -197,9 +192,7 @@ func (s *store) DeleteBefore(ctx context.Context, cutoff time.Time) (int64, erro
 // whitespace collapsed otherwise, cut to previewChars characters.
 func makePreview(body []byte) string {
 	head := body
-	// Compact validates as it goes and writes nothing unless the whole body is valid JSON, so a
-	// separate json.Valid pass would only read the body twice. This is most of the cost of storing
-	// an event, which is why it runs on the consumer's goroutine rather than the writer's.
+	// Compact writes nothing unless the whole body is valid JSON, so json.Valid isn't needed first.
 	var buf bytes.Buffer
 	if json.Compact(&buf, body) == nil {
 		head = buf.Bytes()
@@ -295,13 +288,11 @@ func (s *store) MaxID(ctx context.Context) (int64, error) {
 
 // CountsByExchange counts the events with an id up to upTo that were received at or after from,
 // per bucketWidth since from and per exchange, keyed by each bucket's start in unix milliseconds.
-// It is read once, at start, to seed the in-memory counts (see activity); nothing calls it per
-// request, since it reads every event in the window.
+// It reads every event in the window, so it is for seeding the activity counts, not for requests.
 func (s *store) CountsByExchange(ctx context.Context, from time.Time, bucketWidth time.Duration, upTo int64) (map[int64]map[string]int64, error) {
 	width := bucketWidth.Milliseconds()
 	start := from.UnixMilli()
-	// The range on received_at is served by events_received_at, whose entries carry the id; the
-	// grouping happens in SQLite, so the window costs one pass rather than shipping rows to Go.
+	// The index events_received_at serves the range on received_at, and its entries carry the id.
 	rows, err := s.r.QueryContext(ctx, `
 SELECT ? + ((received_at - ?) / ?) * ? AS bucket, exchange, COUNT(*)
 FROM events

@@ -1,15 +1,5 @@
 # rabbit-tap: one static Go binary with the Nuxt UI embedded, on a distroless base.
-#
-#   docker build -t rabbit-tap .
-#   docker run -p 8080:8080 -v rabbit-tap-data:/data \
-#     -e RABBITMQ_URL=amqp://user:pass@rabbit:5672/ \
-#     -e RABBITMQ_EXCHANGES='events:#,audit' \
-#     rabbit-tap
-#
-# or, to tap every exchange in the vhost, RABBITMQ_MANAGEMENT_URL=http://rabbit:15672 in place of
-# RABBITMQ_EXCHANGES.
-#
-# Configuration is read from the environment at start; see README.md.
+# How to run it and its configuration are in README.md.
 
 # --- UI: Nuxt, generated to static files --------------------------------------------------------
 FROM node:24-bookworm-slim AS web

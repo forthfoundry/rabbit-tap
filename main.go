@@ -210,12 +210,10 @@ func loadManagementConfig(rabbitURL string) (*managementConfig, error) {
 	return m, nil
 }
 
-// defaultQueueName derives the queue name from everything that is fixed when the queue is
-// declared: its bindings and its arguments. Change any of them and rabbit-tap starts on a fresh
-// queue, rather than keeping stale bindings or failing on arguments that no longer match; the
-// old queue, now unused, expires on its own after QUEUE_EXPIRES. Discovered bindings change as
-// exchanges come and go, and are kept up to date on the queue itself, so discovery names its
-// queue by the mode alone.
+// defaultQueueName derives the queue name from the queue's bindings and arguments, so changing any
+// of them starts a fresh queue rather than keeping stale bindings or failing on arguments that no
+// longer match; the old one expires after QUEUE_EXPIRES. Discovered bindings are kept up to date on
+// the queue itself, so discovery names its queue by the mode alone.
 func defaultQueueName(c config) string {
 	parts := make([]string, 0, len(c.taps)+3)
 	for _, t := range c.taps {
