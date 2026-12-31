@@ -14,6 +14,10 @@ permissions:
 # Drop this once node-pre-gyp asks for tar 8.0.2 or later itself.
 overrides:
   '@mapbox/node-pre-gyp>tar': ^8.0.2
+  # @vercel/nft (nitropack traces the server build with it) asks for glob 14 even in its latest release,
+  # 1.11.23, and glob's ignore advisories are fixed only in 15.0.14. nft calls glob() alone, with plain
+  # options, so the major is safe here. Drop this once nft asks for 15.0.14 or later itself.
+  '@vercel/nft>glob': ^15.0.14
   # readdir-glob 3 (nitropack's archiver, at build time) asks for minimatch 10, whose advisories are
   # fixed only in 11. Drop this once archiver takes a readdir-glob that asks for 11.0.10 or later.
   'readdir-glob>minimatch': ^11.0.10
